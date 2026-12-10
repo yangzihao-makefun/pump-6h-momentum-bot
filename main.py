@@ -48,6 +48,7 @@ BUY_SLIPPAGE_BPS = 1500
 SELL_SLIPPAGE_BPS = 2500
 
 first_price = {}    # mint -> price at its CreateEvent
+peak_price = {}     # mint -> highest curve price seen since creation
 created_slot = {}   # mint -> slot of its CreateEvent
 bought = {}         # mint -> slot the buy was sent (one buy per coin)
 peak_ratio = {}     # mint -> best value ratio seen while held
@@ -66,14 +67,20 @@ def on_batch(state, batch):
     tx = state.tx_fee_lamports()
     orders = []
 
-    # Remember every coin's creation price and slot.
+    # Remember every coin's creation price and slot, and track its peak
+    # price so entries never chase a coin that already topped and retraced.
     for e in batch["events"]:
         if e["event"] == "CreateEvent" and e["mint"] not in first_price:
             curve = state.curves.get(e["mint"])
             p = price(curve)
             if p:
                 first_price[e["mint"]] = p
+                peak_price[e["mint"]] = p
                 created_slot[e["mint"]] = e["slot"]
+    for mint in list(first_price):
+        p = price(state.curves.get(mint))
+        if p and p > peak_price.get(mint, 0):
+            peak_price[mint] = p
 
     # Exits first: they free slots and cash for fresh signals.
     for mint, holding in list(state.positions.items()):
@@ -91,9 +98,13 @@ def on_batch(state, batch):
             peak = ratio
             peak_ratio[mint] = peak
         held_slots = state.slot - bought.get(mint, state.slot)
+        # Liquidity collapse: if the curve's real quote reserves have
+        # drained under 0.5 SOL, exit while a sell can still fill.
+        drained = curve is not None and curve.real_quote_reserves < SOL // 2
         should_exit = (
             ratio >= TAKE_PROFIT
             or ratio <= STOP_LOSS
+            or drained
             or (peak >= TRAIL_ARM and ratio <= peak * TRAIL_PULLBACK)
             or (held_slots >= TIME_STOP_SLOTS and ratio < TIME_STOP_MIN_RATIO)
         )
@@ -129,6 +140,10 @@ def on_batch(state, batch):
             continue
         ratio = p / start_price
         if ratio < MIN_PRICE_RATIO or ratio > MAX_PRICE_RATIO:
+            continue
+        # Still near its high: a coin 25%+ off its peak is distribution,
+        # not momentum, however good the ratio vs creation looks.
+        if p < peak_price.get(mint, p) * 0.75:
             continue
         cap = state.max_buy_lamports(mint)
         amount = min(cap, STAKE_LAMPORTS)
